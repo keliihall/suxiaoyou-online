@@ -32,6 +32,8 @@ session_token.json
 *.db
 /data/
 /backend/data/
+/security-scanning/
+/backend/security-scanning/
 .suxiaoyoudb/
 backend/.suxiaoyou/
 

@@ -6,12 +6,16 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.oauth_redirect import loopback_redirect_uri
 from app.auth.local import require_local_session
 from app.connector.model import REMOTE_AUTH_RAW_AUTHORIZATION
 from app.connector.registry import ConnectorPersistenceError
+from app.connector.security_integrations import (
+    SecurityConfigurationError, get_security_profile, validate_security_configuration,
+)
+from app.auth.credential_store import CredentialStoreError
 from app.dependencies import SessionFactoryDep
 from app.mcp.local_approval import LocalMcpApprovalStoreError
 from app.security.audit import record_security_event
@@ -59,13 +63,13 @@ class AuthCallbackBody(BaseModel):
 
 
 @router.get("/oauth/callback")
-async def oauth_callback(code: str, state: str, request: Request):
+async def oauth_callback(request: Request, code: str | None = None, state: str | None = None):
     """OAuth callback — receives auth code from provider redirect."""
     registry = _get_registry(request)
     if registry is None:
         return HTMLResponse("<p>Connector system not available</p>")
 
-    success = await registry.complete_auth(state, code)
+    success = bool(code and state) and await registry.complete_auth(state, code)
 
     from app.api.callback_html import render_callback
     return HTMLResponse(content=render_callback(
@@ -77,6 +81,154 @@ async def oauth_callback(code: str, state: str, request: Request):
 # ------------------------------------------------------------------
 # Detail (after /oauth/callback to avoid route conflict)
 # ------------------------------------------------------------------
+
+
+class SecurityConnectorBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=2048)
+    connection_timeout: int | None = Field(default=None, ge=5, le=120)
+    tool_timeout: int | None = Field(default=None, ge=10, le=300)
+    allowed_targets: list[str] | None = Field(default=None, max_length=50)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=4)
+    max_job_seconds: int | None = Field(default=None, ge=30, le=7200)
+    max_jobs_per_day: int | None = Field(default=None, ge=1, le=100)
+
+
+@router.get("/presets/security")
+async def security_presets() -> dict[str, Any]:
+    return {"presets": [get_security_profile(name) for name in ("zap", "pencheff")]}
+
+
+def _security_jobs(request: Request):
+    return getattr(request.app.state, "security_scan_jobs", None)
+
+
+@router.get("/security-jobs")
+async def security_jobs(request: Request, connector_id: str) -> dict[str, Any]:
+    service = _security_jobs(request)
+    registry = _get_registry(request)
+    connector = registry.get(connector_id) if registry else None
+    if service is None or connector is None or not connector.integration:
+        return {"jobs": []}
+    return {"jobs": [job.to_public_dict() for job in service.list_jobs(connector_id)]}
+
+
+@router.post("/security-jobs/{job_id}/cancel", dependencies=[Depends(require_local_session)])
+async def cancel_security_job(job_id: str, request: Request) -> dict[str, Any]:
+    service = _security_jobs(request)
+    registry = _get_registry(request)
+    if service is None or registry is None:
+        return _failure("security_job_not_found", "Security job not found")
+    for connector in registry.list_connectors():
+        if connector.integration and service.get(job_id, connector_id=connector.id):
+            job = await service.cancel(job_id, connector_id=connector.id)
+            return {"success": True, "job": job.to_public_dict()}
+    return _failure("security_job_not_found", "Security job not found")
+
+
+class AcknowledgeSecurityJobBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    acknowledge_remote_may_run: bool = False
+
+
+@router.post("/security-jobs/{job_id}/acknowledge", dependencies=[Depends(require_local_session)])
+async def acknowledge_security_job(job_id: str, body: AcknowledgeSecurityJobBody, request: Request) -> dict[str, Any]:
+    if body.acknowledge_remote_may_run is not True:
+        return _failure("security_acknowledgement_required", "Remote activity must be checked before releasing admission")
+    service, registry = _security_jobs(request), _get_registry(request)
+    if service is not None and registry is not None:
+        for connector in registry.list_connectors():
+            if connector.integration and service.get(job_id, connector_id=connector.id):
+                job = service.acknowledge_unknown(job_id, connector_id=connector.id, acknowledge_remote_may_run=True)
+                return {"success": True, "job": job.to_public_dict()}
+    return _failure("security_job_not_found", "Security job not found")
+
+
+@router.post("/presets/{integration}", dependencies=[Depends(require_local_session)])
+async def add_security_connector(
+    integration: str, body: SecurityConnectorBody, request: Request,
+) -> dict[str, Any]:
+    registry = _get_registry(request)
+    if registry is None:
+        return _failure("connector_system_unavailable", "Connector system not available")
+    try:
+        if any(value is None for value in body.model_dump(exclude_unset=True).values()):
+            raise ValueError("Configuration values cannot be null")
+        profile = get_security_profile(integration)
+        if profile is None:
+            raise ValueError("A security integration is required")
+        settings = validate_security_configuration(
+            integration, **body.model_dump(exclude_unset=True),
+        )
+        name = settings.pop("name", profile["name"])
+        description = settings.pop("description", "")
+        connector = registry.register_custom(
+            id=profile["id"], name=name, description=description, category="security",
+            integration=integration, **settings,
+        )
+        return {"success": True, "connector": connector.to_dict(), "connectors": registry.status()}
+    except (ConnectorPersistenceError, CredentialStoreError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except SecurityConfigurationError as exc:
+        return _failure(exc.code, "Invalid security connector configuration")
+    except (ValueError, TypeError):
+        return _failure("connector_invalid", "Invalid security connector configuration")
+
+
+@router.patch("/{connector_id}", dependencies=[Depends(require_local_session)])
+async def update_connector(
+    connector_id: str, body: SecurityConnectorBody, request: Request,
+) -> dict[str, Any]:
+    registry = _get_registry(request)
+    if registry is None:
+        return _failure("connector_system_unavailable", "Connector system not available")
+    connector = registry.get(connector_id)
+    if connector is None:
+        return _failure("connector_not_found", "Connector not found")
+    if connector.source != "custom":
+        return _failure("connector_not_custom", "This connector cannot be edited")
+    try:
+        changed = body.model_dump(exclude_unset=True)
+        if any(value is None for value in changed.values()):
+            raise ValueError("Configuration values cannot be null")
+        if connector.integration:
+            fields = ("url", "transport", "connection_timeout", "tool_timeout", "allowed_targets",
+                      "max_concurrent_jobs", "max_job_seconds", "max_jobs_per_day")
+            current = {name: getattr(connector, name) for name in fields}
+            validated = validate_security_configuration(connector.integration, **(current | changed))
+            changed = {name: validated[name] for name in changed}
+        updated = await registry.update_custom(connector_id, **changed)
+        if updated is None:
+            return _failure("connector_not_found", "Connector not found")
+        return {"success": True, "connector": updated.to_dict(), "connectors": registry.status()}
+    except (ConnectorPersistenceError, CredentialStoreError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except SecurityConfigurationError as exc:
+        return _failure(exc.code, "Invalid security connector configuration")
+    except (ValueError, TypeError):
+        return _failure("connector_invalid", "Invalid connector configuration")
+
+
+@router.post("/{connector_id}/test", dependencies=[Depends(require_local_session)])
+async def test_connector_connection(connector_id: str, request: Request) -> dict[str, Any]:
+    registry = _get_registry(request)
+    if registry is None:
+        return _failure("connector_system_unavailable", "Connector system not available")
+    connector = registry.get(connector_id)
+    if connector is None:
+        return _failure("connector_not_found", "Connector not found")
+    if not connector.enabled:
+        return _failure("connector_enable_required", "Enable the connector before testing")
+    connected = await registry.reconnect(connector_id)
+    state = registry.status().get(connector_id, {})
+    return {
+        "success": connected, "error_code": None if connected else "connector_reconnect_failed",
+        "status": state.get("status", "disconnected"),
+        "tools_count": state.get("tools_count", state.get("tools", 0)),
+        "connectors": registry.status(),
+    }
 
 
 @router.get("/{connector_id}")
@@ -134,7 +286,7 @@ async def remove_custom_connector(connector_id: str, request: Request) -> dict[s
     if registry is None:
         return _failure("connector_system_unavailable", "Connector system not available")
     try:
-        success = registry.remove_custom(connector_id)
+        success = await registry.remove_custom(connector_id)
     except ConnectorPersistenceError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     if not success:

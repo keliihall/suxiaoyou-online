@@ -47,6 +47,14 @@ class ConnectorInfo:
     credential_url: str = ""
     allowed_tool_patterns: list[str] = field(default_factory=list)
     approval_required_tool_patterns: list[str] = field(default_factory=list)
+    integration: str = ""
+    transport: str = "auto"
+    connection_timeout: int = 30
+    tool_timeout: int = 300
+    allowed_targets: list[str] = field(default_factory=list)
+    max_concurrent_jobs: int = 1
+    max_job_seconds: int = 1800
+    max_jobs_per_day: int = 20
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise for API responses."""
@@ -62,4 +70,12 @@ class ConnectorInfo:
             "referenced_by": self.referenced_by,
             "auth_mode": self.auth_mode,
             "credential_url": self.credential_url,
+            "integration": self.integration,
+            "transport": self.transport,
+            "connection_timeout": self.connection_timeout,
+            "tool_timeout": self.tool_timeout,
+            "allowed_targets": list(self.allowed_targets),
+            "max_concurrent_jobs": self.max_concurrent_jobs,
+            "max_job_seconds": self.max_job_seconds,
+            "max_jobs_per_day": self.max_jobs_per_day,
         }

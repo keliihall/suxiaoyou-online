@@ -14,10 +14,12 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from app.auth.credential_store import CredentialStoreError
 from app.connector.model import (
     CONNECTOR_PROVENANCE_CUSTOM,
     REMOTE_AUTH_OAUTH_BEARER,
@@ -78,6 +80,7 @@ class ConnectorRegistry:
         # transitions ordered on this registry instance so a stale callback
         # cannot tear down a newer authorization.
         self._google_auth_operation_lock = asyncio.Lock()
+        self._state_operation_lock = asyncio.Lock()
 
         # Persistence paths
         if project_dir:
@@ -206,8 +209,17 @@ class ConnectorRegistry:
         url: str,
         description: str = "",
         category: str = "custom",
+        *,
+        integration: str = "",
+        transport: str = "auto",
+        connection_timeout: int = 30,
+        tool_timeout: int = 300,
+        allowed_targets: list[str] | None = None,
+        max_concurrent_jobs: int = 1,
+        max_job_seconds: int = 1800,
+        max_jobs_per_day: int = 20,
     ) -> ConnectorInfo:
-        """Add a user-defined custom connector."""
+        """Persist a user connector, then publish its disabled runtime config."""
         if id in self._connectors:
             raise ValueError(f"Connector '{id}' already exists")
 
@@ -220,41 +232,192 @@ class ConnectorRegistry:
             category=category,
             enabled=False,
             source=CONNECTOR_PROVENANCE_CUSTOM,
+            integration=integration,
+            transport=transport,
+            connection_timeout=connection_timeout,
+            tool_timeout=tool_timeout,
+            allowed_targets=list(allowed_targets or []),
+            max_concurrent_jobs=max_concurrent_jobs,
+            max_job_seconds=max_job_seconds,
+            max_jobs_per_day=max_jobs_per_day,
         )
+        self._apply_security_profile(connector)
         desired = deepcopy(self._persisted_state)
-        customs = desired.setdefault("custom", [])
-        customs.append({
-            "id": id,
-            "name": name,
-            "url": url,
-            "description": description,
-            "category": category,
-        })
+        desired.setdefault("custom", []).append(self._custom_state(connector))
         self._persist_state(desired)
         self._persisted_state = desired
         self._connectors[id] = connector
-
+        if self._mcp_manager is not None:
+            self._mcp_manager.add_config(id, self._manager_config(connector))
         return connector
 
-    def remove_custom(self, id: str) -> bool:
-        """Remove a custom connector. Returns False if not found or not custom."""
-        connector = self._connectors.get(id)
-        if not connector or connector.source != "custom":
-            return False
+    async def update_custom(
+        self,
+        id: str,
+        *,
+        name: str | None = None,
+        url: str | None = None,
+        description: str | None = None,
+        category: str | None = None,
+        transport: str | None = None,
+        connection_timeout: int | None = None,
+        tool_timeout: int | None = None,
+        allowed_targets: list[str] | None = None,
+        max_concurrent_jobs: int | None = None,
+        max_job_seconds: int | None = None,
+        max_jobs_per_day: int | None = None,
+    ) -> ConnectorInfo | None:
+        """Edit a custom connector without a restart or credential reuse by URL."""
+        async with _external_runtime_transition():
+            async with self._state_operation_lock:
+                connector = self._connectors.get(id)
+                if connector is None or connector.source != CONNECTOR_PROVENANCE_CUSTOM:
+                    return None
+                changes = {
+                    key: value for key, value in {
+                        "name": name,
+                        "url": url,
+                        "description": description,
+                        "category": category,
+                        "transport": transport,
+                        "connection_timeout": connection_timeout,
+                        "tool_timeout": tool_timeout,
+                        "allowed_targets": list(allowed_targets) if allowed_targets is not None else None,
+                        "max_concurrent_jobs": max_concurrent_jobs,
+                        "max_job_seconds": max_job_seconds,
+                        "max_jobs_per_day": max_jobs_per_day,
+                    }.items() if value is not None
+                }
+                updated = replace(connector, **changes)
+                self._apply_security_profile(updated)
+                desired = deepcopy(self._persisted_state)
+                customs = [item for item in desired.get("custom", []) if item.get("id") != id]
+                customs.append(self._custom_state(updated))
+                desired["custom"] = customs
+                # Do not close a healthy connection or mutate its auth until
+                # the durable state write has succeeded.
+                self._persist_state(desired)
+                self._persisted_state = desired
+                self._connectors[id] = updated
+                if self._mcp_manager is not None:
+                    config = self._manager_config(updated)
+                    if self._mcp_manager._config.get(id) != config:
+                        try:
+                            await self._mcp_manager.update_config(
+                                id, config, clear_credentials=connector.url != updated.url,
+                            )
+                        except CredentialStoreError:
+                            self._restore_custom_state(connector)
+                            self._connectors[id] = connector
+                            raise
+                        except Exception:
+                            logger.exception("Failed to connect updated connector '%s'", id)
+                    self.sync_tools()
+                return updated
 
+    async def remove_custom(self, id: str) -> bool:
+        """Persist removal, then close the live client and discard its credentials."""
+        async with self._state_operation_lock:
+            connector = self._connectors.get(id)
+            if not connector or connector.source != CONNECTOR_PROVENANCE_CUSTOM:
+                return False
+            desired = deepcopy(self._persisted_state)
+            desired["custom"] = [c for c in desired.get("custom", []) if c.get("id") != id]
+            desired["enabled"] = [cid for cid in desired.get("enabled", []) if cid != id]
+            self._persist_state(desired)
+            self._persisted_state = desired
+            if self._mcp_manager is not None:
+                try:
+                    await self._mcp_manager.remove_config(id)
+                except CredentialStoreError:
+                    self._restore_custom_state(connector)
+                    raise
+            del self._connectors[id]
+            self.sync_tools()
+            return True
+
+    def _restore_custom_state(self, connector: ConnectorInfo) -> None:
+        """Roll back one failed credential transition without losing new IDs."""
         desired = deepcopy(self._persisted_state)
-        customs = desired.get("custom", [])
-        desired["custom"] = [c for c in customs if c.get("id") != id]
-        desired["enabled"] = [
-            connector_id
-            for connector_id in desired.get("enabled", [])
-            if connector_id != id
-        ]
+        desired["custom"] = [
+            item for item in desired.get("custom", []) if item.get("id") != connector.id
+        ] + [self._custom_state(connector)]
+        if connector.enabled and connector.id not in desired.setdefault("enabled", []):
+            desired["enabled"].append(connector.id)
         self._persist_state(desired)
         self._persisted_state = desired
-        del self._connectors[id]
 
-        return True
+    @staticmethod
+    def _custom_state(connector: ConnectorInfo) -> dict[str, Any]:
+        # Trust/provenance, tool approval patterns, and secrets are never
+        # restored from user-controlled JSON. Security profiles are reapplied
+        # from the server-owned catalog on every load and edit.
+        return {
+            key: deepcopy(getattr(connector, key))
+            for key in (
+                "id", "name", "url", "description", "category", "integration",
+                "transport", "connection_timeout", "tool_timeout", "allowed_targets",
+                "max_concurrent_jobs", "max_job_seconds", "max_jobs_per_day",
+            )
+        }
+
+    @staticmethod
+    def _apply_security_profile(connector: ConnectorInfo) -> None:
+        """Apply server-owned constraints for supported security integrations."""
+        from app.connector.security_integrations import (
+            get_security_profile,
+            validate_security_configuration,
+        )
+
+        profile = get_security_profile(connector.integration)
+        if profile is None:
+            return
+        if connector.id != profile["id"]:
+            raise ValueError("Security integration requires its assigned connector ID")
+        values = {
+            key: deepcopy(getattr(connector, key))
+            for key in (
+                "url", "transport", "connection_timeout", "tool_timeout", "allowed_targets",
+                "max_concurrent_jobs", "max_job_seconds", "max_jobs_per_day",
+            )
+        }
+        if values["transport"] == "auto":
+            values["transport"] = "streamable_http"
+        validated = validate_security_configuration(connector.integration, **values)
+        for key, value in validated.items():
+            setattr(connector, key, value)
+        connector.auth_mode = profile["auth_mode"]
+        connector.credential_url = profile["credential_url"]
+        connector.allowed_tool_patterns = list(profile["allowed_tool_patterns"])
+        connector.approval_required_tool_patterns = list(
+            profile["approval_required_tool_patterns"]
+        )
+
+    @staticmethod
+    def _manager_config(connector: ConnectorInfo) -> dict[str, Any]:
+        if connector.type == "local":
+            return {
+                "type": "local", "enabled": connector.enabled,
+                **connector.local_config,
+                "connector_provenance": connector.source,
+            }
+        return {
+            "type": "remote",
+            "url": connector.url,
+            "enabled": connector.enabled,
+            "auth_mode": connector.auth_mode,
+            "allowed_tool_patterns": list(connector.allowed_tool_patterns),
+            "approval_required_tool_patterns": list(connector.approval_required_tool_patterns),
+            "connector_provenance": connector.source,
+            "integration": connector.integration,
+            "transport": connector.transport,
+            "timeout": connector.connection_timeout,
+            "tool_timeout": connector.tool_timeout,
+            "allowed_targets": list(connector.allowed_targets),
+            "max_concurrent_jobs": connector.max_concurrent_jobs,
+            "max_job_seconds": connector.max_job_seconds,
+            "max_jobs_per_day": connector.max_jobs_per_day,
+        }
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -269,7 +432,7 @@ class ConnectorRegistry:
         for custom in self._persisted_state.get("custom", []):
             cid = custom.get("id", "")
             if cid and cid not in self._connectors:
-                self._connectors[cid] = ConnectorInfo(
+                restored = ConnectorInfo(
                     id=cid,
                     name=custom.get("name", cid),
                     url=custom.get("url", ""),
@@ -278,7 +441,21 @@ class ConnectorRegistry:
                     category=custom.get("category", "custom"),
                     enabled=cid in self._persisted_state.get("enabled", []),
                     source=CONNECTOR_PROVENANCE_CUSTOM,
+                    integration=custom.get("integration", ""),
+                    transport=custom.get("transport", "auto"),
+                    connection_timeout=custom.get("connection_timeout", 30),
+                    tool_timeout=custom.get("tool_timeout", 300),
+                    allowed_targets=list(custom.get("allowed_targets", [])),
+                    max_concurrent_jobs=custom.get("max_concurrent_jobs", 1),
+                    max_job_seconds=custom.get("max_job_seconds", 1800),
+                    max_jobs_per_day=custom.get("max_jobs_per_day", 20),
                 )
+                try:
+                    self._apply_security_profile(restored)
+                except ValueError:
+                    logger.warning("Skipping invalid persisted security connector '%s'", cid)
+                    continue
+                self._connectors[cid] = restored
 
         # Inject credentials into local connectors that need them
         # Preparing the registry is part of the readiness-critical startup
@@ -287,29 +464,10 @@ class ConnectorRegistry:
         self._inject_local_credentials(resolve_secrets=False)
 
         # Build MCP config dict from all connectors (enabled or not)
-        mcp_config: dict[str, Any] = {}
-        for cid, connector in self._connectors.items():
-            if connector.type == "local":
-                mcp_config[cid] = {
-                    "type": "local",
-                    "enabled": connector.enabled,
-                    **connector.local_config,
-                    # This server-owned value must follow user/plugin config
-                    # so a local config cannot override its trust boundary.
-                    "connector_provenance": connector.source,
-                }
-            else:
-                mcp_config[cid] = {
-                    "type": "remote",
-                    "url": connector.url,
-                    "enabled": connector.enabled,
-                    "auth_mode": connector.auth_mode,
-                    "allowed_tool_patterns": list(connector.allowed_tool_patterns),
-                    "approval_required_tool_patterns": list(
-                        connector.approval_required_tool_patterns
-                    ),
-                    "connector_provenance": connector.source,
-                }
+        mcp_config = {
+            cid: self._manager_config(connector)
+            for cid, connector in self._connectors.items()
+        }
 
         self._mcp_manager = McpManager(
             mcp_config,
@@ -372,33 +530,34 @@ class ConnectorRegistry:
 
     async def _enable_unlocked(self, id: str) -> bool:
         async with _external_runtime_transition():
-            connector = self._connectors.get(id)
-            if not connector or connector.enabled:
-                return False
+            async with self._state_operation_lock:
+                connector = self._connectors.get(id)
+                if not connector or connector.enabled:
+                    return False
 
-            desired = deepcopy(self._persisted_state)
-            enabled = desired.setdefault("enabled", [])
-            if id not in enabled:
-                enabled.append(id)
-            self._persist_state(desired)
-            self._persisted_state = desired
-            connector.enabled = True
-            logger.info("Connector enabled: %s", id)
-            if self._mcp_manager:
-                config = self._mcp_manager._config.get(id)
-                if isinstance(config, dict):
-                    config["enabled"] = True
+                desired = deepcopy(self._persisted_state)
+                enabled = desired.setdefault("enabled", [])
+                if id not in enabled:
+                    enabled.append(id)
+                self._persist_state(desired)
+                self._persisted_state = desired
+                connector.enabled = True
+                logger.info("Connector enabled: %s", id)
+                if self._mcp_manager:
+                    config = self._mcp_manager._config.get(id)
+                    if isinstance(config, dict):
+                        config["enabled"] = True
 
-            # Actually connect the MCP server only while the same transition
-            # lock still protects the emergency-stop decision.
-            if self._mcp_manager and not _external_runtime_stopped():
-                try:
-                    await self._mcp_manager.reconnect(id)
-                except Exception as e:
-                    logger.warning("Failed to connect '%s' after enable: %s", id, e)
-                self.sync_tools()
+                # Actually connect the MCP server only while the same transition
+                # lock still protects the emergency-stop decision.
+                if self._mcp_manager and not _external_runtime_stopped():
+                    try:
+                        await self._mcp_manager.reconnect(id)
+                    except Exception as e:
+                        logger.warning("Failed to connect '%s' after enable: %s", id, e)
+                    self.sync_tools()
 
-            return True
+                return True
 
     async def disable(self, id: str) -> bool:
         """Disable a connector and disconnect it."""
@@ -414,33 +573,34 @@ class ConnectorRegistry:
         return await self._disable_unlocked(id)
 
     async def _disable_unlocked(self, id: str) -> bool:
-        connector = self._connectors.get(id)
-        if not connector or not connector.enabled:
-            return False
+        async with self._state_operation_lock:
+            connector = self._connectors.get(id)
+            if not connector or not connector.enabled:
+                return False
 
-        desired = deepcopy(self._persisted_state)
-        desired["enabled"] = [
-            connector_id
-            for connector_id in desired.get("enabled", [])
-            if connector_id != id
-        ]
-        self._persist_state(desired)
-        self._persisted_state = desired
-        connector.enabled = False
-        logger.info("Connector disabled: %s", id)
+            desired = deepcopy(self._persisted_state)
+            desired["enabled"] = [
+                connector_id
+                for connector_id in desired.get("enabled", [])
+                if connector_id != id
+            ]
+            self._persist_state(desired)
+            self._persisted_state = desired
+            connector.enabled = False
+            logger.info("Connector disabled: %s", id)
 
-        # Disconnect the MCP server
-        if self._mcp_manager:
-            config = self._mcp_manager._config.get(id)
-            if isinstance(config, dict):
-                config["enabled"] = False
-            try:
-                await self._mcp_manager.disable(id)
-            except Exception as e:
-                logger.warning("Failed to disconnect '%s' after disable: %s", id, e)
-            self.sync_tools()
+            # Disconnect the MCP server
+            if self._mcp_manager:
+                config = self._mcp_manager._config.get(id)
+                if isinstance(config, dict):
+                    config["enabled"] = False
+                try:
+                    await self._mcp_manager.disable(id)
+                except Exception as e:
+                    logger.warning("Failed to disconnect '%s' after disable: %s", id, e)
+                self.sync_tools()
 
-        return True
+            return True
 
     async def connect(self, id: str, redirect_uri: str) -> dict[str, str] | None:
         """Start OAuth flow for a connector. Returns auth URL info or None."""
@@ -488,11 +648,12 @@ class ConnectorRegistry:
         return await self._disconnect_unlocked(id)
 
     async def _disconnect_unlocked(self, id: str) -> bool:
-        if not self._mcp_manager:
-            return False
-        result = await self._mcp_manager.disconnect_auth(id)
-        self.sync_tools()
-        return result
+        async with self._state_operation_lock:
+            if not self._mcp_manager:
+                return False
+            result = await self._mcp_manager.disconnect_auth(id)
+            self.sync_tools()
+            return result
 
     async def reconnect(self, id: str) -> bool:
         """Reconnect a specific connector."""
@@ -530,17 +691,18 @@ class ConnectorRegistry:
 
     async def _reconnect_unlocked(self, id: str) -> bool:
         async with _external_runtime_transition():
-            connector = self._connectors.get(id)
-            if (
-                _external_runtime_stopped()
-                or connector is None
-                or not connector.enabled
-                or not self._mcp_manager
-            ):
-                return False
-            result = await self._mcp_manager.reconnect(id)
-            self.sync_tools()
-            return result
+            async with self._state_operation_lock:
+                connector = self._connectors.get(id)
+                if (
+                    _external_runtime_stopped()
+                    or connector is None
+                    or not connector.enabled
+                    or not self._mcp_manager
+                ):
+                    return False
+                result = await self._mcp_manager.reconnect(id)
+                self.sync_tools()
+                return result
 
     async def reconnect_google_runtime_locked(self) -> bool:
         """Reconnect Google while its direct-OAuth operation lock is held."""

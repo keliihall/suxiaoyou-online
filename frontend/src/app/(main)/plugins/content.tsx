@@ -22,6 +22,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { SecurityConnectorRow } from "@/components/connectors/security-connector-row";
 import { api } from "@/lib/api";
 import { API, IS_DESKTOP, queryKeys } from "@/lib/constants";
 import { desktopAPI } from "@/lib/tauri-api";
@@ -51,6 +52,7 @@ import {
   useApproveLocalStartup,
   useAddCustomConnector,
   useSetConnectorToken,
+  useAddConnectorPreset,
 } from "@/hooks/use-connectors";
 import type { PluginInfo, SkillInfo, StoreSkill } from "@/types/plugins";
 import type { ConnectorInfo } from "@/types/connectors";
@@ -143,6 +145,7 @@ function ConnectorsTab({ search }: { search: string }) {
   const { t } = useTranslation("plugins");
   const { data, isLoading } = useConnectors();
   const [showAdd, setShowAdd] = useState(false);
+  const addPreset = useAddConnectorPreset();
 
   const connectors = data?.connectors ?? {};
   const entries = Object.entries(connectors);
@@ -172,7 +175,7 @@ function ConnectorsTab({ search }: { search: string }) {
   const categoryOrder = [
     "communication", "productivity", "dev-tools", "design", "crm",
     "analytics", "marketing", "sales", "data", "legal", "operations",
-    "knowledge", "bio-research", "custom", "other",
+    "knowledge", "bio-research", "security", "custom", "other",
   ];
   const sortedCategories = Object.keys(byCategory).sort(
     (a, b) => (categoryOrder.indexOf(a) ?? 99) - (categoryOrder.indexOf(b) ?? 99),
@@ -186,15 +189,34 @@ function ConnectorsTab({ search }: { search: string }) {
             {t("connectedCount", { count: connectedCount })} / {entries.length}
           </p>
         )}
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-10 rounded-xl px-4 text-[13px]"
-          onClick={() => setShowAdd(!showAdd)}
-        >
-          <Plus className="h-3 w-3 mr-1" />
-          {t("addCustom")}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {(["zap", "pencheff"] as const)
+            .filter((integration) => !entries.some(([, connector]) => connector.integration === integration))
+            .map((integration) => (
+              <Button
+                key={integration}
+                variant="outline"
+                size="sm"
+                className="h-10 rounded-xl px-3 text-[13px]"
+                disabled={isLoading || addPreset.isPending}
+                onClick={() => addPreset.mutate(integration)}
+              >
+                {addPreset.isPending && addPreset.variables === integration
+                  ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  : <Plus className="mr-1.5 h-3.5 w-3.5" />}
+                {integration === "zap" ? "ZAP" : "Pencheff"}
+              </Button>
+            ))}
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-10 rounded-xl px-4 text-[13px]"
+            onClick={() => setShowAdd(!showAdd)}
+          >
+            <Plus className="h-3 w-3 mr-1" />
+            {t("addCustom")}
+          </Button>
+        </div>
       </div>
 
       {showAdd && <AddConnectorForm onClose={() => setShowAdd(false)} />}
@@ -221,7 +243,9 @@ function ConnectorsTab({ search }: { search: string }) {
               </h3>
               <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
                 {byCategory[cat].map(([id, connector]) => (
-                  <ConnectorRow key={id} id={id} connector={connector} />
+                  connector.integration === "zap" || connector.integration === "pencheff"
+                    ? <SecurityConnectorRow key={id} id={id} connector={connector} />
+                    : <ConnectorRow key={id} id={id} connector={connector} />
                 ))}
               </div>
             </div>

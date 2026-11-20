@@ -53,6 +53,10 @@ class McpToolWrapper(ToolDefinition):
     @property
     def description(self) -> str:
         desc = self._mcp_tool.description or f"MCP tool from {self._client.name}"
+        if getattr(self._client, "config", {}).get("integration"):
+            desc += (" Online enforces configured target scopes and persists long calls as background jobs. "
+                     "Use security_job_status with the returned job_id to collect the result. "
+                     "Reports are delivered as previewable session files; server filesystem paths are managed automatically.")
         return f"[MCP: {self._client.name}] {desc}"
 
     @property
@@ -67,6 +71,10 @@ class McpToolWrapper(ToolDefinition):
         return self._client.tool_requires_approval(self._mcp_tool.name)
 
     def parameters_schema(self) -> dict[str, Any]:
+        if getattr(self._client, "config", {}).get("integration") in {"zap", "pencheff"}:
+            from app.security_scanning.adapter import security_tool_schema
+
+            return security_tool_schema(self._client, self._mcp_tool)
         schema = self._mcp_tool.inputSchema
         if isinstance(schema, dict):
             # Ensure it has type: object for OpenAI function calling
@@ -77,6 +85,10 @@ class McpToolWrapper(ToolDefinition):
         return {"type": "object", "properties": {}}
 
     async def execute(self, args: dict[str, Any], ctx: "ToolContext") -> ToolResult:
+        if getattr(self._client, "config", {}).get("integration") in {"zap", "pencheff"}:
+            from app.security_scanning.adapter import execute_security_tool
+
+            return await execute_security_tool(self._client, self._mcp_tool, args, ctx)
         try:
             result = await self._client.call_tool(self._mcp_tool.name, args)
         except Exception as e:

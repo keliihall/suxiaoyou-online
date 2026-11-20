@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
+import os
 import re
+import ssl
+import stat
 from contextlib import AsyncExitStack
+from datetime import timedelta
 from typing import Any, Callable
 
 import anyio
+import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
@@ -244,13 +249,20 @@ class McpClient:
 
         headers = self._request_headers()
 
-        # Try streamable HTTP first, fall back to SSE
+        transport = self.config.get("transport", "auto")
+        if transport not in {"auto", "streamable_http", "sse"}:
+            raise ValueError("Unsupported MCP transport")
+        if transport == "sse":
+            await self._try_transport(lambda stack: self._enter_sse(stack, url, headers))
+            return
         try:
             await self._try_transport(
                 lambda stack: self._enter_streamable_http(stack, url, headers),
             )
             return
         except Exception as e:
+            if transport == "streamable_http":
+                raise
             logger.warning(
                 "MCP server '%s': streamable HTTP failed: %s",
                 self.name,
@@ -300,13 +312,30 @@ class McpClient:
     async def _enter_streamable_http(
         self, stack: AsyncExitStack, url: str, headers: dict[str, str],
     ) -> None:
+        kwargs: dict[str, Any] = {}
+        if self.config.get("integration"):
+            kwargs["httpx_client_factory"] = self._security_httpx_client
         read_stream, write_stream, _ = await stack.enter_async_context(
-            streamablehttp_client(url, headers=headers)
+            streamablehttp_client(url, headers=headers, **kwargs)
         )
         self._session = await stack.enter_async_context(
             ClientSession(read_stream, write_stream)
         )
         await self._session.initialize()
+
+    def _security_httpx_client(self, headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
+        # Only deployment configuration selects the CA. Neither model arguments
+        # nor browser connector settings can disable certificate verification.
+        verify: ssl.SSLContext | bool = True
+        is_zap = self.config.get("integration") == "zap"
+        if is_zap:
+            ca = os.environ.get("SUXIAOYOU_SECURITY_MCP_CA_BUNDLE")
+            if ca:
+                verify = ssl.create_default_context(cafile=ca)
+        return httpx.AsyncClient(
+            headers=headers, timeout=timeout or httpx.Timeout(30), auth=auth,
+            verify=verify, follow_redirects=False, trust_env=not is_zap,
+        )
 
     async def _enter_sse(
         self, stack: AsyncExitStack, url: str, headers: dict[str, str],
@@ -363,6 +392,26 @@ class McpClient:
             raise ValueError(
                 "Arbitrary remote MCP headers are not supported; use a managed auth mode"
             )
+        if not self._oauth_token and self.config.get("integration") == "zap":
+            # The supervisor mounts only this tenant's scanner volume read-only.
+            # No connector/model field selects a credential file.
+            key_file = os.environ.get("SUXIAOYOU_ZAP_MCP_KEY_FILE")
+            if key_file:
+                try:
+                    descriptor = os.open(key_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(descriptor, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                                or info.st_uid != os.getuid()):
+                            raise ValueError("Managed scanner key storage is unsafe")
+                        value = stream.read(8193).decode("utf-8").strip()
+                    if not value or len(value) > 8192 or any(ord(c) < 33 for c in value):
+                        raise ValueError("Managed scanner key is invalid")
+                    self._oauth_token = value
+                except FileNotFoundError:
+                    # The engine is ready before the optional scanner. An
+                    # explicit test/reconnect can retry after it starts.
+                    pass
         if not self._oauth_token:
             return {}
         if self.auth_mode == REMOTE_AUTH_RAW_AUTHORIZATION:
@@ -413,6 +462,11 @@ class McpClient:
         if self._session is None:
             raise RuntimeError(f"MCP server '{self.name}' is not connected")
         try:
+            if self.config.get("integration"):
+                return await self._session.call_tool(
+                    tool_name, arguments,
+                    read_timeout_seconds=timedelta(seconds=self.config.get("tool_timeout", 300)),
+                )
             return await self._session.call_tool(tool_name, arguments)
         except asyncio.CancelledError:
             raise

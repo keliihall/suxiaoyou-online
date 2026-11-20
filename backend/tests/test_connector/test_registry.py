@@ -118,26 +118,30 @@ class TestRemoveCustom:
         with patch.object(ConnectorRegistry, "_load_catalog", return_value={}):
             return ConnectorRegistry(project_dir=str(tmp_path))
 
-    def test_removes_custom(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_removes_custom(self, tmp_path: Path):
         reg = self._make_registry(tmp_path)
         reg.register_custom("my-tool", "My Tool", "https://my.tool/sse")
-        assert reg.remove_custom("my-tool") is True
+        assert await reg.remove_custom("my-tool") is True
         assert reg.get("my-tool") is None
 
-    def test_returns_false_for_builtin(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_returns_false_for_builtin(self, tmp_path: Path):
         reg = self._make_registry(tmp_path)
         reg.register_from_plugin(
             "p",
             {"slack": {"url": "https://s.io", "type": "remote"}},
             source="builtin",
         )
-        assert reg.remove_custom("slack") is False
+        assert await reg.remove_custom("slack") is False
 
-    def test_returns_false_for_nonexistent(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_returns_false_for_nonexistent(self, tmp_path: Path):
         reg = self._make_registry(tmp_path)
-        assert reg.remove_custom("nope") is False
+        assert await reg.remove_custom("nope") is False
 
-    def test_persistence_failure_does_not_remove_connector(
+    @pytest.mark.asyncio
+    async def test_persistence_failure_does_not_remove_connector(
         self, tmp_path: Path
     ) -> None:
         reg = self._make_registry(tmp_path)
@@ -149,7 +153,7 @@ class TestRemoveCustom:
             side_effect=OSError("read-only filesystem"),
         ):
             with pytest.raises(ConnectorPersistenceError, match="could not be saved"):
-                reg.remove_custom("my-tool")
+                await reg.remove_custom("my-tool")
 
         assert reg.get("my-tool") is not None
         assert reg._persisted_state == before

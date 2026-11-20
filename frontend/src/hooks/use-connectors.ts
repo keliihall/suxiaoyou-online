@@ -6,7 +6,13 @@ import type { TFunction } from "i18next";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { API, queryKeys } from "@/lib/constants";
-import type { ConnectorsResponse } from "@/types/connectors";
+import type {
+  ConnectorConfiguration,
+  ConnectorInfo,
+  ConnectorTestResult,
+  ConnectorsResponse,
+  SecurityConnectorJob,
+} from "@/types/connectors";
 
 type PluginTranslator = TFunction<"plugins">;
 
@@ -37,6 +43,18 @@ const CONNECTOR_ERROR_KEYS: Record<string, string> = {
   connector_auth_callback_failed: "connectorConnectFailed",
   connector_disconnect_failed: "connectorDisconnectFailed",
   connector_reconnect_failed: "connectorReconnectFailed",
+  connector_test_failed: "connectorTestFailed",
+  connector_configuration_invalid: "connectorErrorInvalid",
+  connector_url_invalid: "connectorErrorInvalidUrl",
+  connector_preset_exists: "connectorErrorPresetExists",
+  connector_target_invalid: "connectorErrorInvalidTargets",
+  connector_targets_required: "connectorErrorTargetsRequired",
+  connector_integration_invalid: "connectorErrorInvalid",
+  connector_endpoint_not_allowed: "connectorErrorEndpointNotAllowed",
+  connector_targets_invalid: "connectorErrorInvalidTargets",
+  security_scope_required: "connectorErrorTargetsRequired",
+  security_limit_exceeded: "securityLimitExceeded",
+  security_job_not_found: "securityJobNotFound",
 };
 
 class LocalizedConnectorError extends Error {}
@@ -62,11 +80,7 @@ function ensureSuccess<T extends ConnectorMutationResult>(
   return result;
 }
 
-function errorDetail(
-  error: unknown,
-  t: PluginTranslator,
-  fallbackKey: string,
-) {
+function errorDetail(error: unknown, t: PluginTranslator, fallbackKey: string) {
   if (error instanceof LocalizedConnectorError) return error.message;
   if (
     typeof error === "object" &&
@@ -116,12 +130,12 @@ export function useConnectorConnect() {
   const { t } = useTranslation("plugins");
   return useMutation({
     mutationFn: async (id: string) => {
-      const result = await api.post<ConnectorMutationResult & {
-        auth_url?: string;
-        state?: string;
-      }>(
-        API.CONNECTORS.CONNECT(id),
-      );
+      const result = await api.post<
+        ConnectorMutationResult & {
+          auth_url?: string;
+          state?: string;
+        }
+      >(API.CONNECTORS.CONNECT(id));
       return ensureSuccess(t, result, "connectorConnectFailed");
     },
     onError: (error) => {
@@ -172,9 +186,13 @@ export function useApproveLocalStartup() {
   const queryClient = useQueryClient();
   const { t } = useTranslation("plugins");
   return useMutation({
-    mutationFn: async (
-      { id, fingerprint }: { id: string; fingerprint: string },
-    ) => {
+    mutationFn: async ({
+      id,
+      fingerprint,
+    }: {
+      id: string;
+      fingerprint: string;
+    }) => {
       const result = await api.post<{
         success: boolean;
         error?: string | null;
@@ -256,5 +274,134 @@ export function useRemoveConnector() {
     onError: (error) => {
       toast.error(errorDetail(error, t, "connectorRemoveFailed"));
     },
+  });
+}
+
+export function useAddConnectorPreset() {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation("plugins");
+  return useMutation({
+    mutationFn: async (integration: "zap" | "pencheff") => {
+      const result = await api.post<
+        ConnectorMutationResult & { connector?: ConnectorInfo }
+      >(`/api/connectors/presets/${integration}`, {});
+      return ensureSuccess(t, result, "connectorAddFailed");
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.connectors });
+    },
+    onError: (error) =>
+      toast.error(errorDetail(error, t, "connectorAddFailed")),
+  });
+}
+
+export function useUpdateConnectorConfiguration() {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation("plugins");
+  return useMutation({
+    mutationFn: async ({
+      id,
+      ...body
+    }: ConnectorConfiguration & { id: string }) => {
+      const result = await api.patch<
+        ConnectorMutationResult & { connector?: ConnectorInfo }
+      >(API.CONNECTORS.DETAIL(id), body);
+      return ensureSuccess(t, result, "connectorUpdateFailed");
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.connectors });
+    },
+    onError: (error) =>
+      toast.error(errorDetail(error, t, "connectorUpdateFailed")),
+  });
+}
+
+export function useTestConnector() {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation("plugins");
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const result = await api.post<ConnectorTestResult>(
+        `/api/connectors/${id}/test`,
+      );
+      return ensureSuccess(t, result, "connectorTestFailed");
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.connectors });
+    },
+    onError: (error) =>
+      toast.error(errorDetail(error, t, "connectorTestFailed")),
+  });
+}
+
+export function useSecurityConnectorJobs(connectorId: string) {
+  return useQuery({
+    queryKey: [...queryKeys.connectors, "security-jobs", connectorId],
+    queryFn: () =>
+      api.get<{ jobs: SecurityConnectorJob[] }>(
+        `/api/connectors/security-jobs?connector_id=${encodeURIComponent(connectorId)}`,
+      ),
+    select: (result) => result.jobs.slice(0, 20),
+    refetchInterval: (query) =>
+      query.state.data?.jobs.some((job) =>
+        ["queued", "running", "cancel_requested"].includes(job.status),
+      )
+        ? 5_000
+        : false,
+  });
+}
+
+export function useCancelSecurityConnectorJob() {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation("plugins");
+  return useMutation({
+    mutationFn: async (jobId: string) => {
+      const result = await api.post<
+        ConnectorMutationResult & { job?: SecurityConnectorJob }
+      >(`/api/connectors/security-jobs/${encodeURIComponent(jobId)}/cancel`);
+      return ensureSuccess(t, result, "securityJobCancelFailed");
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: [...queryKeys.connectors, "security-jobs"],
+      });
+    },
+    onError: (error) =>
+      toast.error(errorDetail(error, t, "securityJobCancelFailed")),
+  });
+}
+
+export function useAcknowledgeSecurityConnectorJob() {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation("plugins");
+  return useMutation({
+    mutationFn: async (jobId: string) => {
+      const result = await api.post<
+        ConnectorMutationResult & { job?: SecurityConnectorJob }
+      >(`/api/connectors/security-jobs/${encodeURIComponent(jobId)}/acknowledge`, {
+        acknowledge_remote_may_run: true,
+      });
+      return ensureSuccess(t, result, "securityJobAcknowledgeFailed");
+    },
+    onSuccess: (result) => {
+      if (result.job) {
+        const acknowledged = result.job;
+        queryClient.setQueriesData<{ jobs: SecurityConnectorJob[] }>(
+          { queryKey: [...queryKeys.connectors, "security-jobs"] },
+          (current) =>
+            current && {
+              ...current,
+              jobs: current.jobs.map((job) =>
+                job.id === acknowledged.id ? acknowledged : job,
+              ),
+            },
+        );
+      }
+      queryClient.invalidateQueries({
+        queryKey: [...queryKeys.connectors, "security-jobs"],
+      });
+    },
+    onError: (error) =>
+      toast.error(errorDetail(error, t, "securityJobAcknowledgeFailed")),
   });
 }

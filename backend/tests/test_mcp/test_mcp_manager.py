@@ -444,3 +444,163 @@ class TestCompleteAuth:
         mgr = McpManager({})
         result = await mgr.complete_auth("unknown_state", "code123")
         assert result is False
+
+
+class TestLiveConfiguration:
+    @pytest.mark.asyncio
+    async def test_shutdown_during_auth_discovery_cannot_add_pending_login(self):
+        from app.mcp.oauth import AuthServerMeta
+
+        mgr = McpManager({"srv": {"type": "remote", "url": "https://old.test", "enabled": True}})
+        mgr._token_store = MagicMock(get_client_id=MagicMock(return_value="test-client"))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def discover(url):
+            entered.set()
+            await release.wait()
+            return AuthServerMeta("https://auth.test/authorize", "https://auth.test/token")
+
+        with patch("app.mcp.manager.discover_auth_server", side_effect=discover):
+            authorizing = asyncio.create_task(mgr.start_auth("srv", "https://app.test/callback"))
+            await asyncio.wait_for(entered.wait(), 1)
+            shutdown = asyncio.create_task(mgr.shutdown())
+            await asyncio.sleep(0)
+            release.set()
+            assert await asyncio.wait_for(authorizing, 1) is None
+            await asyncio.wait_for(shutdown, 1)
+        assert mgr._pending_auths == {}
+        assert mgr._pending_auth_generations == {}
+
+    @pytest.mark.asyncio
+    async def test_queued_reconnect_cannot_resurrect_removed_config(self):
+        mgr = McpManager({"srv": {"type": "remote", "url": "https://old.test", "enabled": True}})
+        mgr._token_store = MagicMock(get=MagicMock(return_value=None))
+        client = _mock_client("srv")
+        mgr._clients["srv"] = client
+        lock = mgr._operation_lock("srv")
+        await lock.acquire()
+        removing = asyncio.create_task(mgr.remove_config("srv"))
+        reconnecting = asyncio.create_task(mgr.reconnect("srv"))
+        await asyncio.sleep(0)
+        lock.release()
+        with patch.object(mgr, "_new_client") as factory:
+            await removing
+            assert await reconnecting is False
+            factory.assert_not_called()
+        assert mgr._config == {}
+        assert mgr._clients == {}
+        client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_startup_uses_latest_config_when_other_server_awaits(self):
+        mgr = McpManager({
+            "first": {"type": "remote", "url": "https://first.test", "enabled": True},
+            "removed": {"type": "remote", "url": "https://old.test", "enabled": True},
+        })
+        mgr._token_store = MagicMock(get=MagicMock(return_value=None))
+        entered, release = asyncio.Event(), asyncio.Event()
+        first = _mock_client("first")
+        late = _mock_client("late")
+
+        async def connect():
+            entered.set()
+            await release.wait()
+
+        first.connect.side_effect = connect
+        with patch.object(mgr, "_new_client", side_effect=[first, late]) as factory:
+            startup = asyncio.create_task(mgr.startup())
+            await asyncio.wait_for(entered.wait(), 1)
+            await mgr.remove_config("removed")
+            mgr.add_config("late", {"type": "remote", "url": "https://late.test", "enabled": False})
+            release.set()
+            await asyncio.wait_for(startup, 1)
+        assert factory.call_count == 1
+        assert set(mgr._clients) == {"first"}
+        assert set(mgr._config) == {"first", "late"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change", ["remove", "edit", "disconnect", "disable", "shutdown", "static_token"])
+    async def test_old_oauth_exchange_cannot_restore_credentials_after_change(self, change):
+        from app.mcp.oauth import AuthServerMeta, PendingAuth, TokenSet
+
+        mgr = McpManager({"srv": {"type": "remote", "url": "https://old.test", "enabled": True}})
+        mgr._token_store = MagicMock(get=MagicMock(return_value=None))
+        pending = PendingAuth(
+            server_name="srv", mcp_url="https://old.test",
+            auth_meta=AuthServerMeta("https://auth.test/authorize", "https://auth.test/token"),
+            pkce_verifier="test", state="pending", redirect_uri="https://app.test/callback",
+        )
+        mgr._pending_auths["pending"] = pending
+        mgr._pending_auth_generations["pending"] = 0
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def exchange(**kwargs):
+            entered.set()
+            await release.wait()
+            return TokenSet(access_token="obsolete-test-token")
+
+        with patch("app.mcp.manager.exchange_code", side_effect=exchange):
+            completion = asyncio.create_task(mgr.complete_auth("pending", "test-code"))
+            await asyncio.wait_for(entered.wait(), 1)
+            if change == "remove":
+                await mgr.remove_config("srv")
+            elif change == "edit":
+                await mgr.update_config("srv", {"type": "remote", "url": "https://new.test", "enabled": False})
+            elif change == "disconnect":
+                await mgr.disconnect_auth("srv")
+            elif change == "disable":
+                await mgr.disable("srv")
+            elif change == "shutdown":
+                await mgr.shutdown()
+            else:
+                assert mgr.set_static_token("srv", "new-test-token") is True
+                mgr._token_store.save.reset_mock()
+            release.set()
+            assert await asyncio.wait_for(completion, 1) is False
+        mgr._token_store.save.assert_not_called()
+        assert mgr._clients == {}
+
+    @pytest.mark.asyncio
+    async def test_oauth_success_keeps_token_even_if_server_connection_fails(self):
+        from app.mcp.oauth import AuthServerMeta, PendingAuth, TokenSet
+
+        mgr = McpManager({"srv": {"type": "remote", "url": "https://old.test", "enabled": True}})
+        mgr._token_store = MagicMock(get=MagicMock(return_value=None))
+        meta = AuthServerMeta("https://auth.test/authorize", "https://auth.test/token")
+        mgr._pending_auths["pending"] = PendingAuth(
+            server_name="srv", mcp_url="https://old.test", auth_meta=meta,
+            pkce_verifier="test", state="pending", redirect_uri="https://app.test/callback",
+        )
+        mgr._pending_auth_generations["pending"] = 0
+        tokens = TokenSet(access_token="current-test-token")
+        with (
+            patch("app.mcp.manager.exchange_code", AsyncMock(return_value=tokens)),
+            patch.object(mgr, "_connect_locked", AsyncMock(side_effect=RuntimeError("offline"))),
+        ):
+            assert await mgr.complete_auth("pending", "test-code") is True
+        mgr._token_store.save.assert_called_once_with("srv", tokens, meta)
+
+    @pytest.mark.asyncio
+    async def test_token_change_during_connect_does_not_publish_stale_client(self):
+        mgr = McpManager({"srv": {"type": "remote", "url": "https://old.test", "enabled": True}})
+        mgr._token_store = MagicMock(get=MagicMock(return_value=None))
+        entered, release = asyncio.Event(), asyncio.Event()
+        stale, current = _mock_client("srv"), _mock_client("srv")
+
+        async def connect():
+            entered.set()
+            await release.wait()
+
+        stale.connect.side_effect = connect
+        with patch.object(mgr, "_new_client", side_effect=[stale, current]) as factory:
+            reconnect = asyncio.create_task(mgr.reconnect("srv"))
+            await asyncio.wait_for(entered.wait(), 1)
+            assert mgr.set_static_token("srv", "new-test-token") is True
+            latest = asyncio.create_task(mgr.reconnect("srv"))
+            await asyncio.sleep(0)
+            release.set()
+            assert await asyncio.wait_for(reconnect, 1) is False
+            assert await asyncio.wait_for(latest, 1) is True
+        assert factory.call_count == 2
+        stale.close.assert_awaited_once()
+        assert mgr._clients["srv"] is current

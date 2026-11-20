@@ -163,7 +163,8 @@ class McpTokenStore:
 
     def has_token(self, server_name: str) -> bool:
         """Check if we have tokens stored for a server."""
-        return server_name in self._data
+        entry = self._data.get(server_name)
+        return isinstance(entry, dict) and bool(entry.get("access_token"))
 
     def get_client_id(self, server_name: str) -> str | None:
         """Retrieve stored client_id from dynamic registration."""

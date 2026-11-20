@@ -24,6 +24,7 @@ from app.cloud.database import get_db
 from app.cloud.identity import require_user
 from app.cloud.models import TenantRuntime, User, utcnow
 from app.cloud.secrets import ModelSecretVault
+from app.cloud.runtime_zap import TenantZapRuntime, ZAP_ENV, runtime_has_zap
 
 router = APIRouter()
 _locks: dict[str, asyncio.Lock] = {}
@@ -37,7 +38,7 @@ class RuntimeUnavailable(RuntimeError):
     """Controlled message: Docker errors may contain internal environment data."""
 
 
-class RuntimeSupervisor:
+class RuntimeSupervisor(TenantZapRuntime):
     def __init__(self, database, settings):
         self.database, self.settings = database, settings
         self._vault = None
@@ -135,7 +136,8 @@ class RuntimeSupervisor:
 
     async def status(self, user_id: str) -> dict:
         if not self.settings.full_runtime_enabled:
-            return {"status": "unavailable", "ready": False, "workspace": "/tenant/workspaces"}
+            return {"status": "unavailable", "ready": False, "workspace": "/tenant/workspaces",
+                    "zap_status": "stopped" if self.settings.runtime_zap_enabled else "disabled"}
         record = await self.record(user_id)
         status, message = "stopped", ""
         if record:
@@ -151,19 +153,33 @@ class RuntimeSupervisor:
         result = {"status": status, "ready": status == "ready", "workspace": "/tenant/workspaces"}
         if message:
             result["error"] = message
+        result.update(await self._zap_status(record, runtime_ready=result["ready"]))
         return result
 
     async def start(self, user_id: str, *, restart: bool = False) -> dict:
         if not self.settings.full_runtime_enabled:
             raise RuntimeUnavailable("完整云端运行环境尚未启用")
         async with self._lock(user_id):
-            if not restart and (await self.status(user_id))["ready"]:
-                return await self.status(user_id)
+            current = await self.status(user_id) if not restart else None
+            if current and current["ready"]:
+                if not self.settings.runtime_zap_enabled:
+                    return current
+                current_record = await self.record(user_id)
+                current_info = await self._inspect(current_record)
+                if runtime_has_zap(current_info):
+                    try:
+                        await self._start_zap(current_record)
+                    except (RuntimeUnavailable, TimeoutError):
+                        self._zap_error(current_record, "ZAP 运行实例启动失败，请检查服务配置")
+                    return await self.status(user_id)
+                # An existing engine needs a replacement to attach its new
+                # read-only scanner mount; no hot bind mount is possible.
             record = await self.record(user_id)
             owner = hashlib.sha256(user_id.encode()).hexdigest()
             name, volume = f"sxy-user-{owner[:32]}", f"sxy-data-{owner[:32]}"
             if record:
                 info = await self._inspect(record)
+                await self._stop_zap(record, info)
                 if info:
                     await self._docker("stop", "--time", "30", record.container_name, timeout=45)
                     await self._docker("rm", "--force", record.container_name)
@@ -194,6 +210,14 @@ class RuntimeSupervisor:
                 record.state, record.error, record.updated_at = "starting", "", utcnow()
                 await db.commit()
             try:
+                zap_volume = None
+                if self.settings.runtime_zap_enabled:
+                    try:
+                        zap_volume = await self._prepare_zap(record)
+                    except (RuntimeUnavailable, TimeoutError):
+                        # Missing scanner images/storage must not take the
+                        # original office/chat engine out of service.
+                        self._zap_error(record, "ZAP 存储初始化失败，请检查镜像和存储配置")
                 network_args = ["--publish", "127.0.0.1::8080"]
                 if self.settings.runtime_network_mode:
                     network = f"sxy-net-{owner[:32]}"
@@ -215,8 +239,11 @@ class RuntimeSupervisor:
                     "CLOUD_ENGINE_GATEWAY_URL": self.settings.runtime_gateway_url,
                     "CLOUD_ENGINE_ALLOWED_ORIGIN": self.settings.allowed_origin,
                     "SUXIAOYOU_OAUTH_CALLBACK_ORIGIN": self.settings.allowed_origin,
+                    "SUXIAOYOU_SECURITY_TARGET_CIDRS": self.settings.runtime_security_target_cidrs,
                     "CLOUD_ENGINE_MAX_UPLOAD_BYTES": str(min(self.settings.max_upload_bytes,
                         max(1, self.settings.runtime_max_body_bytes - 1024 * 1024)))}
+                if zap_volume:
+                    child_env.update(ZAP_ENV)
                 office = getattr(self, "office_gateway", None)
                 if office:
                     child_env["CLOUD_ENGINE_OFFICE_URL"] = self.settings.runtime_office_url
@@ -231,10 +258,13 @@ class RuntimeSupervisor:
                     "--pids-limit", str(self.settings.runtime_pids), "--user", "10001:10001",
                     "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
                     *network_args, "--mount", f"type=volume,source={volume},target=/tenant",
+                    *(["--mount", f"type=volume,source={zap_volume},target=/tenant-zap,readonly"] if zap_volume else []),
                     "--env", "CLOUD_ENGINE_AUTH_TOKEN", "--env", "CLOUD_ENGINE_CAPABILITY",
                     "--env", "CLOUD_ENGINE_GATEWAY_URL", "--env", "CLOUD_ENGINE_ALLOWED_ORIGIN",
                     "--env", "SUXIAOYOU_OAUTH_CALLBACK_ORIGIN",
+                    "--env", "SUXIAOYOU_SECURITY_TARGET_CIDRS",
                     "--env", "CLOUD_ENGINE_MAX_UPLOAD_BYTES",
+                    *[arg for key in ZAP_ENV for arg in ("--env", key) if zap_volume],
                     *(["--env", "CLOUD_ENGINE_OFFICE_URL", "--env", "CLOUD_ENGINE_OFFICE_PUBLIC_KEY"] if office else []),
                     self.settings.runtime_image, env=child_env, timeout=60)
                 deadline, port = time.monotonic() + self.settings.runtime_start_timeout, None
@@ -253,6 +283,15 @@ class RuntimeSupervisor:
                         TenantRuntime.generation == generation).values(
                         state="running", host_port=port, container_id=info["Id"], updated_at=utcnow()))
                     await db.commit()
+                if zap_volume:
+                    record.container_id = info["Id"]
+                    try:
+                        # Start only after the owning engine is healthy. The
+                        # image's real healthcheck governs zap_status; daemon
+                        # creation alone never means the scanner is ready.
+                        await self._start_zap(record)
+                    except (RuntimeUnavailable, TimeoutError):
+                        self._zap_error(record, "ZAP 运行实例启动失败，请检查服务配置")
             except (RuntimeUnavailable, TimeoutError) as exc:
                 message = str(exc) if isinstance(exc, RuntimeUnavailable) else "用户运行实例启动超时"
                 async with self.database.sessions() as db:
@@ -275,7 +314,9 @@ class RuntimeSupervisor:
                     await db.execute(update(TenantRuntime).where(TenantRuntime.user_id == user_id).values(
                         state="stopped", host_port=None, updated_at=utcnow()))
                     await db.commit()
-                if await self._inspect(record):
+                info = await self._inspect(record)
+                await self._stop_zap(record, info)
+                if info:
                     await self._docker("stop", "--time", "30", record.container_name, timeout=45)
                     await self._docker("rm", "--force", record.container_name)
         return await self.status(user_id)

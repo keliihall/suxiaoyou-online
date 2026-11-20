@@ -2,6 +2,7 @@
 
 import {
   getBackendToken,
+  getBackendTokenSync,
   getBackendUrl,
   IS_DESKTOP,
   resolveApiUrl,
@@ -60,6 +61,8 @@ async function buildAuthHeaders(): Promise<Record<string, string>> {
     const token = await getBackendToken();
     return { Authorization: `Bearer ${token}` };
   }
+  const devToken = getBackendTokenSync();
+  if (devToken) return { Authorization: `Bearer ${devToken}` };
   return {};
 }
 

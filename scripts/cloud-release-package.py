@@ -26,6 +26,9 @@ SOURCE_FILES = (
     "deploy/cloud/Dockerfile.api", "deploy/cloud/Dockerfile.api.dockerignore",
     "deploy/cloud/Dockerfile.web", "deploy/cloud/Dockerfile.web.dockerignore",
     "deploy/cloud/Dockerfile.runtime", "deploy/cloud/Dockerfile.runtime.dockerignore",
+    "deploy/cloud/Dockerfile.zap", "deploy/cloud/Dockerfile.zap.dockerignore",
+    "deploy/cloud/zap-sources.json", "deploy/cloud/prepare-zap.py", "deploy/cloud/zap-worker.py",
+    "deploy/cloud/zap-deployment.md", "deploy/cloud/security-mcp-deployment.md",
     "deploy/cloud/nginx.conf", "deploy/cloud/backup.py",
     "backend/requirements.txt", "backend/requirements-cloud.in", "backend/requirements-cloud.txt",
     "backend/alembic.ini", "backend/cloud_alembic.ini",
@@ -33,6 +36,7 @@ SOURCE_FILES = (
     "frontend/next-env.d.ts", "frontend/tsconfig.json", "frontend/postcss.config.mjs",
     "frontend/eslint.config.mjs", "frontend/scripts/prepare-pdfjs-assets.mjs",
     "scripts/cloud-release-package.py",
+    "scripts/zap-mcp-smoke.py", "scripts/security-mcp-online-smoke.py",
 )
 SOURCE_DIRECTORIES = (
     "backend/app", "backend/release_packaging", "backend/alembic", "backend/cloud_alembic",

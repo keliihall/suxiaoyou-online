@@ -401,6 +401,9 @@ async def _shutdown_runtime(
         lambda: _stop_active_generation_jobs(stream_manager, shutdown_timeout),
     )
     if app_state is not None:
+        security_jobs = getattr(app_state, "security_scan_jobs", None)
+        if security_jobs is not None:
+            await step("security scan jobs", security_jobs.shutdown)
         async def uninstall_office_runtime() -> None:
             from app.office_validation.runtime import uninstall_office_v11_runtime
 
@@ -780,6 +783,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.ollama.manager import OllamaManager
 
     data_dir = Path.cwd()  # Desktop mode: run.py sets cwd to the data directory
+    from app.security_scanning.jobs import SecurityScanJobService
+    from app.security_scanning.runtime import set_job_service
+
+    security_scan_jobs = SecurityScanJobService(data_dir / "security-scanning" / "jobs.sqlite3")
+    security_scan_jobs.recover_interrupted_jobs()
+    app.state.security_scan_jobs = security_scan_jobs
+    set_job_service(security_scan_jobs)
     from app.security.control import SecurityControl, set_security_control
 
     security_control = SecurityControl(data_dir / "security-state.json")

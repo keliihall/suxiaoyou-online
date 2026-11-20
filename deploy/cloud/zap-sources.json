@@ -1,0 +1,43 @@
+{
+  "format_version": 1,
+  "zap_version": "2.17.0",
+  "mcp_version": "0.4.0+sxy.utf8.1",
+  "java_base": "eclipse-temurin:17-jdk-noble@sha256:e7984fb69c35910b108a5070b30631c8d350142317b91a5f57313d753fd69987",
+  "artifacts": [
+    {
+      "name": "ZAP_2.17.0_Linux.tar.gz",
+      "url": "https://github.com/zaproxy/zaproxy/releases/download/v2.17.0/ZAP_2.17.0_Linux.tar.gz",
+      "sha256": "efe799aaa3627db683b43f00c9c210aea0b75c00cc8f0a0f0434d12bb3ddde5a"
+    },
+    {
+      "name": "mcp-alpha-0.4.0.zap",
+      "url": "https://github.com/zaproxy/zap-extensions/releases/download/mcp-v0.4.0/mcp-alpha-0.4.0.zap",
+      "sha256": "4aef855074cdc1e19bc40d281fa52d72d8f73a249d4cada73c0aab808f4d12c0"
+    },
+    {
+      "name": "automation-beta-0.59.0.zap",
+      "url": "https://github.com/zaproxy/zap-extensions/releases/download/automation-v0.59.0/automation-beta-0.59.0.zap",
+      "sha256": "6cb28f527d1edfc5fcf7982c2632a91573d3b72fccb42a86ae200dd2b9bf3387"
+    },
+    {
+      "name": "reports-release-0.44.0.zap",
+      "url": "https://github.com/zaproxy/zap-extensions/releases/download/reports-v0.44.0/reports-release-0.44.0.zap",
+      "sha256": "f9bba543d522bdaf57c6db9b2fe3b47cadc0eca1de84ccd6304df628ea63ba64"
+    },
+    {
+      "name": "spider-release-0.20.0.zap",
+      "url": "https://github.com/zaproxy/zap-extensions/releases/download/spider-v0.20.0/spider-release-0.20.0.zap",
+      "sha256": "82acf7e307fdd4f46ac4d387656370ecad9c2ab940e1c81d9776768bacdedcd5"
+    },
+    {
+      "name": "McpHttpMessageHandler.java",
+      "url": "https://raw.githubusercontent.com/zaproxy/zap-extensions/mcp-v0.4.0/addOns/mcp/src/main/java/org/zaproxy/addon/mcp/McpHttpMessageHandler.java",
+      "sha256": "5b2b5d57f19b40cff6e0167b312053baa34d5c0e09b8705589ce49033a3736af"
+    }
+  ],
+  "utf8_patch": {
+    "upstream_commit": "201b7a2bfbb65e9188c4a08d8853906252c47ecb",
+    "patched_source_sha256": "6c577d3ab01758cbb7b2273c76fbca23eeae7e1f5587f1c3fb060d70c166b7b2",
+    "changes": ["Decode request body as UTF-8", "Set response Content-Length in bytes"]
+  }
+}

@@ -38,8 +38,16 @@ Currently allowed unauthenticated:
   Tauri watchdog; contain no secrets, do not mutate state.
 * ``/favicon.svg``, ``/manifest.json`` — PWA asset serves.
 * ``/_next/*`` — Next.js static bundle (JS/CSS/fonts).
+* ``GET /api/connectors/oauth/callback`` — an OAuth provider's browser
+  redirect cannot carry the local bearer. This exact method/path consumes
+  an existing high-entropy, single-use OAuth state and uses the stored PKCE
+  verifier; it cannot initiate authorization. The MCP manager also fences
+  completions against endpoint edits, revocation and runtime shutdown.
 Everything else (``/api/*``, ``/v1/*`` OpenAI-compat, ``/shutdown``,
 root ``/``, anything a future router mounts) requires a valid token.
+The cloud gateway still authenticates its session cookie and selects the
+owning tenant before proxying this callback; this exception applies only
+inside the selected local/tenant engine, never to cloud tenant routing.
 
 Token sources
 -------------
@@ -75,7 +83,8 @@ logger = logging.getLogger(__name__)
 # Exact-path allowlist — these routes skip authentication entirely. Keep
 # this set minimal: every entry is a public endpoint and must be audited
 # against the criterion "does it leak secrets or mutate state?". Anything
-# outside this set (and the prefix allowlist below) is authenticated.
+# outside this set, the prefix allowlist and the exact method/path exception
+# below is authenticated.
 _PUBLIC_PATHS = frozenset({
     "/livez",          # Tauri watchdog liveness probe
     "/health",         # Provider status dump, no secrets
@@ -89,6 +98,11 @@ _PUBLIC_PATHS = frozenset({
 _PUBLIC_PREFIXES: tuple[str, ...] = (
     "/_next/",  # Next.js static bundle (JS/CSS/fonts)
 )
+
+# Browser redirects cannot attach a bearer token. Keep the sole OAuth
+# exception separate from method-independent public assets/probes: POST
+# callbacks, OAuth initiation, other providers and path suffixes stay private.
+_PUBLIC_METHOD_PATHS = frozenset({("GET", "/api/connectors/oauth/callback")})
 
 _RATE_WINDOW = 60  # seconds — not user-tunable
 
@@ -106,14 +120,16 @@ class _RateBucket:
         return len(self.timestamps)
 
 
-def _requires_auth(path: str) -> bool:
-    """Return True unless ``path`` is explicitly allowlisted as public.
+def _requires_auth(path: str, *, method: str = "") -> bool:
+    """Return True unless the path or exact method/path is explicitly public.
 
     Deny-by-default: adding a new endpoint does not require remembering
     to wire up auth — the middleware already protects it. Making an
     endpoint public is the exceptional case and must be an explicit
     code change here.
     """
+    if (method.upper(), path) in _PUBLIC_METHOD_PATHS:
+        return False
     if path in _PUBLIC_PATHS:
         return False
     for prefix in _PUBLIC_PREFIXES:
@@ -185,7 +201,7 @@ class AuthMiddleware:
             return
 
         path = scope.get("path", "")
-        if not _requires_auth(path):
+        if not _requires_auth(path, method=scope.get("method", "")):
             await self.app(scope, receive, send)
             return
 

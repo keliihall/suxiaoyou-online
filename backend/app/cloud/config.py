@@ -23,6 +23,13 @@ class CloudSettings(BaseSettings):
     full_runtime_enabled: bool = True
     runtime_docker_host: str = "unix:///var/run/docker.sock"
     runtime_image: str = "suxiaoyou-online-runtime:local"
+    runtime_zap_enabled: bool = False
+    runtime_zap_image: str = "suxiaoyou-online-zap:local"
+    runtime_zap_memory: str = "1536m"
+    runtime_zap_cpus: float = Field(default=1.0, ge=0.1, le=8)
+    runtime_zap_pids: int = Field(default=256, ge=32, le=1024)
+    runtime_zap_start_timeout: int = Field(default=30, ge=5, le=120)
+    runtime_security_target_cidrs: str = Field(default="", max_length=2048)
     runtime_gateway_url: str = "http://host.docker.internal:8018/api/cloud/internal/inference/v1"
     runtime_office_url: str = "http://host.docker.internal:8018/api/cloud/internal/office"
     runtime_network_mode: bool = False
@@ -58,6 +65,15 @@ class CloudSettings(BaseSettings):
         if not value.startswith(("postgresql+asyncpg://", "sqlite+aiosqlite://")):
             raise ValueError("Cloud databases must use PostgreSQL/asyncpg or SQLite/aiosqlite")
         return value
+
+    @field_validator("runtime_security_target_cidrs")
+    @classmethod
+    def scanner_network_policy(cls, value: str) -> str:
+        import ipaddress
+        networks = [ipaddress.ip_network(item.strip(), strict=False) for item in value.split(",") if item.strip()]
+        if len(networks) > 50:
+            raise ValueError("At most 50 scanner target networks are supported")
+        return ",".join(str(network) for network in networks)
 
     @field_validator("allowed_origin")
     @classmethod

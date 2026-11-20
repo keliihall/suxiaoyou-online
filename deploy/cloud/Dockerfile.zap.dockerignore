@@ -1,0 +1,6 @@
+**
+!deploy
+!deploy/cloud
+!deploy/cloud/zap-sources.json
+!deploy/cloud/prepare-zap.py
+!deploy/cloud/zap-worker.py

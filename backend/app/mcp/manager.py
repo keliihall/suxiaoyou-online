@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 import secrets
+from threading import Lock
 from typing import Any, Callable
 
 from app.connector.model import REMOTE_AUTH_RAW_AUTHORIZATION
@@ -46,12 +48,18 @@ class McpManager:
         self._config = mcp_config
         self._clients: dict[str, McpClient] = {}
         self._token_store = McpTokenStore(project_dir)
+        self._credential_write_lock = Lock()
         self._approval_store = approval_store or LocalMcpApprovalStore(project_dir)
         self._start_allowed = start_allowed or (lambda: True)
         self._accepting_starts = True
         self._shutdown_requests = 0
         self._operation_locks: dict[str, asyncio.Lock] = {}
         self._operation_generations: dict[str, int] = {}
+        # OAuth completions are fenced separately from reconnect generations:
+        # reconnect is harmless to a pending login, but editing/removing a
+        # server or revoking credentials must invalidate an in-flight exchange.
+        self._auth_generations: dict[str, int] = {}
+        self._pending_auth_generations: dict[str, int] = {}
         self._pending_auths: dict[str, PendingAuth] = {}  # keyed by state param
 
     def _new_client(self, name: str, config: dict[str, Any]) -> McpClient:
@@ -94,6 +102,73 @@ class McpManager:
     def _advance_generation(self, name: str) -> None:
         self._operation_generations[name] = self._operation_generations.get(name, 0) + 1
 
+    def _invalidate_auth(self, name: str) -> None:
+        self._auth_generations[name] = self._auth_generations.get(name, 0) + 1
+        for state, pending in list(self._pending_auths.items()):
+            if pending.server_name == name:
+                self._pending_auths.pop(state, None)
+                self._pending_auth_generations.pop(state, None)
+
+    def add_config(self, name: str, config: dict[str, Any]) -> None:
+        """Install a newly persisted server without opening a connection.
+
+        This synchronous operation has no await point. Registration can thus
+        publish its disabled config immediately after the atomic state write,
+        even when the manager was already prepared at application startup.
+        """
+
+        if name in self._config:
+            raise ValueError(f"MCP server '{name}' already exists")
+        self._config[name] = config
+        self._advance_generation(name)
+
+    async def update_config(
+        self,
+        name: str,
+        config: dict[str, Any],
+        *,
+        clear_credentials: bool = False,
+    ) -> bool:
+        """Replace a persisted configuration under the connector lifecycle lock."""
+
+        async with self._operation_lock(name):
+            # Protected-store failure must leave the prior endpoint/client
+            # intact so the registry can roll back the durable URL edit.
+            if clear_credentials:
+                with self._credential_write_lock:
+                    self._token_store.delete(name)
+            self._invalidate_auth(name)
+            self._config[name] = config
+            self._advance_generation(name)
+            old_client = self._clients.pop(name, None)
+            if old_client is not None:
+                try:
+                    await old_client.close()
+                except Exception:
+                    logger.exception("Error closing updated MCP server '%s'", name)
+            if not config.get("enabled", True) or not self._can_start():
+                return False
+            try:
+                return await self._connect_locked(name, config)
+            finally:
+                self._advance_generation(name)
+
+    async def remove_config(self, name: str) -> None:
+        """Remove config, credentials, and tools without allowing stale reconnects."""
+
+        async with self._operation_lock(name):
+            with self._credential_write_lock:
+                self._token_store.delete(name)
+            self._invalidate_auth(name)
+            self._config.pop(name, None)
+            self._advance_generation(name)
+            client = self._clients.pop(name, None)
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception("Error closing removed MCP server '%s'", name)
+
     async def _inject_stored_token(self, name: str, client: McpClient) -> None:
         """Load/refresh protected credentials while the connector lock is held."""
 
@@ -101,7 +176,10 @@ class McpManager:
         # dialog. Enabled connectors auto-connect only after application
         # readiness; keep that explicit operation off the event loop so the UI
         # remains responsive while the user decides.
+        auth_generation = self._auth_generations.get(name, 0)
         stored = await asyncio.to_thread(self._token_store.get, name)
+        if self._auth_generations.get(name, 0) != auth_generation:
+            return
         if stored and not stored.expired:
             client.set_oauth_token(stored.access_token)
         elif stored and stored.expired and stored.refresh_token:
@@ -109,12 +187,20 @@ class McpManager:
             if auth_meta:
                 try:
                     new_tokens = await refresh_token(auth_meta, stored.refresh_token)
-                    await asyncio.to_thread(
-                        self._token_store.save,
-                        name,
-                        new_tokens,
-                        auth_meta,
-                    )
+                    if self._auth_generations.get(name, 0) != auth_generation:
+                        return
+                    def save_current_refresh() -> bool:
+                        # A new PAT may be saved while this off-loop native
+                        # vault operation is queued. The older OAuth refresh
+                        # must not overwrite it when that thread starts.
+                        with self._credential_write_lock:
+                            if self._auth_generations.get(name, 0) != auth_generation:
+                                return False
+                            self._token_store.save(name, new_tokens, auth_meta)
+                            return True
+
+                    if not await asyncio.to_thread(save_current_refresh):
+                        return
                     client.set_oauth_token(new_tokens.access_token)
                     logger.info("Refreshed OAuth token for MCP server '%s'", name)
                 except Exception as exc:
@@ -123,6 +209,7 @@ class McpManager:
     async def _connect_locked(self, name: str, config: dict[str, Any]) -> bool:
         """Replace and connect one client; caller owns its operation lock."""
 
+        auth_generation = self._auth_generations.get(name, 0)
         previous = self._clients.pop(name, None)
         if previous is not None:
             await previous.close()
@@ -131,9 +218,13 @@ class McpManager:
 
         client = self._new_client(name, config)
         await self._inject_stored_token(name, client)
+        if self._auth_generations.get(name, 0) != auth_generation:
+            await client.close()
+            return False
         if (
             config.get("auth_mode") == REMOTE_AUTH_RAW_AUTHORIZATION
             and not client._oauth_token
+            and not (config.get("integration") == "zap" and os.environ.get("SUXIAOYOU_ZAP_MCP_KEY_FILE"))
         ):
             client.status = "needs_auth"
             client.error = None
@@ -152,7 +243,10 @@ class McpManager:
 
         # shutdown/emergency-stop can close the gate while connect awaits.  Do
         # not publish that client, and make a best-effort close before return.
-        if not self._can_start():
+        if (
+            not self._can_start()
+            or self._auth_generations.get(name, 0) != auth_generation
+        ):
             await client.close()
             return False
         self._clients[name] = client
@@ -166,17 +260,16 @@ class McpManager:
             self._accepting_starts = False
             return
         self._accepting_starts = True
-        for name, config in self._config.items():
-            if not isinstance(config, dict):
-                continue
-            if not config.get("enabled", True):
-                logger.info("MCP server '%s' is disabled, skipping", name)
-                continue
-
+        for name in list(self._config):
             lock = self._operation_lock(name)
             async with lock:
                 if not self._can_start():
                     break
+                # Configuration can be edited/removed while another server is
+                # connecting. Read it only after obtaining its own lock.
+                config = self._config.get(name)
+                if not isinstance(config, dict) or not config.get("enabled", True):
+                    continue
                 existing = self._clients.get(name)
                 if existing is not None and existing.status == "connected":
                     continue
@@ -199,7 +292,10 @@ class McpManager:
         self._accepting_starts = False
         try:
             self._pending_auths.clear()
+            self._pending_auth_generations.clear()
             names = set(self._config) | set(self._clients) | set(self._operation_locks)
+            for name in names:
+                self._invalidate_auth(name)
             for name in sorted(names):
                 async with self._operation_lock(name):
                     client = self._clients.pop(name, None)
@@ -221,6 +317,20 @@ class McpManager:
             for mcp_tool in client.list_tools():
                 wrapper = McpToolWrapper(client, mcp_tool)
                 result.append(wrapper)
+            if client.config.get("integration") in {"zap", "pencheff"}:
+                from mcp.types import Tool as McpTool
+                from app.security_scanning.adapter import bind_security_client
+
+                bind_security_client(client)
+                for action in ("status", "cancel"):
+                    result.append(McpToolWrapper(client, McpTool(
+                        name=f"security_job_{action}",
+                        description=(f"{action.title()} a durable scanner job from this conversation. "
+                                     "Use the returned job_id after starting a background scan. "
+                                     "Unknown means remote completion or stop is unconfirmed."),
+                        inputSchema={"type": "object", "properties": {"job_id": {"type": "string"}},
+                                     "required": ["job_id"], "additionalProperties": False},
+                    )))
         return result
 
     def status(self) -> dict[str, dict[str, Any]]:
@@ -414,17 +524,18 @@ class McpManager:
 
     async def reconnect(self, name: str) -> bool:
         """Reconnect a specific MCP server. Returns True if successful."""
-        config = self._config.get(name)
-        if not isinstance(config, dict) or not config.get("enabled", True):
-            return False
         observed_generation = self._operation_generations.get(name, 0)
         async with self._operation_lock(name):
+            config = self._config.get(name)
+            if not isinstance(config, dict) or not config.get("enabled", True):
+                return False
             # Coalesce reconnects that waited behind another lifecycle change.
             # This is important for duplicate UI requests because startup can
             # itself have externally visible side effects.
             if self._operation_generations.get(name, 0) != observed_generation:
                 client = self._clients.get(name)
-                return bool(client and client.status == "connected")
+                if client and client.status == "connected":
+                    return True
             if not self._can_start():
                 return False
             try:
@@ -436,6 +547,10 @@ class McpManager:
         """Close one connector under the same lifecycle lock as startup."""
 
         async with self._operation_lock(name):
+            config = self._config.get(name)
+            if isinstance(config, dict):
+                config["enabled"] = False
+            self._invalidate_auth(name)
             client = self._clients.get(name)
             if client is None:
                 self._advance_generation(name)
@@ -463,20 +578,22 @@ class McpManager:
         validator = McpClient(name, config, start_allowed=self._can_start)
         _ = validator.auth_mode
 
-        self._token_store.save(
-            name,
-            TokenSet(
-                access_token=token,
-                refresh_token=None,
-                expires_at=0,
-                token_type=(
-                    "RawAuthorization"
-                    if validator.auth_mode == REMOTE_AUTH_RAW_AUTHORIZATION
-                    else "Bearer"
+        with self._credential_write_lock:
+            self._token_store.save(
+                name,
+                TokenSet(
+                    access_token=token,
+                    refresh_token=None,
+                    expires_at=0,
+                    token_type=(
+                        "RawAuthorization"
+                        if validator.auth_mode == REMOTE_AUTH_RAW_AUTHORIZATION
+                        else "Bearer"
+                    ),
+                    scope="",
                 ),
-                scope="",
-            ),
-        )
+            )
+            self._invalidate_auth(name)
         # The next lifecycle operation injects the protected value while
         # holding this connector's async lock.  Do not mutate a live client
         # synchronously while reconnect/shutdown may be using it.
@@ -490,6 +607,15 @@ class McpManager:
         self, name: str, redirect_uri: str
     ) -> dict[str, str] | None:
         """Start an OAuth flow for a server. Returns auth URL + state, or None."""
+        async with self._operation_lock(name):
+            if not self._can_start():
+                return None
+            return await self._start_auth_locked(name, redirect_uri)
+
+    async def _start_auth_locked(
+        self, name: str, redirect_uri: str
+    ) -> dict[str, str] | None:
+        auth_generation = self._auth_generations.get(name, 0)
         config = self._config.get(name)
         if not isinstance(config, dict):
             return None
@@ -504,6 +630,12 @@ class McpManager:
         auth_meta = await discover_auth_server(url)
         if not auth_meta or not auth_meta.authorization_endpoint:
             return None
+        if config.get("integration") == "pencheff":
+            # Clerk advertises OIDC discovery scopes that its dynamically
+            # registered MCP client cannot request (openid returns
+            # invalid_scope). Use the client's default resource grant; no
+            # identity/profile scopes are needed to call the MCP service.
+            auth_meta.scopes = []
 
         # Obtain client_id: stored → DCR → fallback probe
         client_id = self._token_store.get_client_id(name) or ""
@@ -549,6 +681,11 @@ class McpManager:
             client_id=client_id,
         )
 
+        if (
+            not self._can_start()
+            or self._auth_generations.get(name, 0) != auth_generation
+        ):
+            return None
         # Store pending auth
         self._pending_auths[state] = PendingAuth(
             server_name=name,
@@ -559,6 +696,7 @@ class McpManager:
             redirect_uri=redirect_uri,
             client_id=client_id,
         )
+        self._pending_auth_generations[state] = auth_generation
 
         return {"auth_url": auth_url, "state": state}
 
@@ -566,6 +704,7 @@ class McpManager:
         """Complete an OAuth flow with the auth code. Returns True if successful."""
         logger.warning("[OAuth] complete_auth called (state=%s..., %d pending)", state[:8], len(self._pending_auths))
         pending = self._pending_auths.pop(state, None)
+        auth_generation = self._pending_auth_generations.pop(state, None)
         if not pending:
             logger.warning("[OAuth] No pending auth found for state=%s (keys: %s)", state[:8], list(self._pending_auths.keys())[:3])
             return False
@@ -590,38 +729,41 @@ class McpManager:
             logger.warning("[OAuth] Token exchange FAILED for '%s': %s", pending.server_name, e, exc_info=True)
             return False
 
-        # Store tokens
-        self._token_store.save(pending.server_name, tokens, pending.auth_meta)
-
-        # Try to connect through the same serialized lifecycle path used by
-        # every other reconnect. Token acquisition remains successful even if
-        # the remote MCP endpoint is temporarily unavailable.
-        try:
-            connected = await self.reconnect(pending.server_name)
-            if connected:
-                logger.warning(
-                    "[OAuth] MCP connection succeeded for '%s'",
-                    pending.server_name,
-                )
-            else:
-                logger.warning(
-                    "[OAuth] MCP reconnect did not connect for '%s' (token stored OK)",
-                    pending.server_name,
-                )
-        except Exception as exc:
-            logger.warning(
-                "[OAuth] MCP reconnect failed for '%s': %s (token stored OK)",
-                pending.server_name,
-                exc,
-            )
-
-        # Token was obtained — that's a success regardless of MCP connection
-        return True
+        async with self._operation_lock(pending.server_name):
+            config = self._config.get(pending.server_name)
+            # A remote exchange may finish after edit/remove/disconnect. It
+            # must never restore a removed token or send it to a new endpoint.
+            if (
+                auth_generation is None
+                or self._auth_generations.get(pending.server_name, 0) != auth_generation
+                or not isinstance(config, dict)
+                or config.get("url") != pending.mcp_url
+                or not self._can_start()
+            ):
+                return False
+            with self._credential_write_lock:
+                self._token_store.save(pending.server_name, tokens, pending.auth_meta)
+            if config.get("enabled", True):
+                try:
+                    await self._connect_locked(pending.server_name, config)
+                except Exception as exc:
+                    logger.warning(
+                        "[OAuth] MCP reconnect failed for '%s': %s (token stored OK)",
+                        pending.server_name,
+                        exc,
+                    )
+                finally:
+                    self._advance_generation(pending.server_name)
+            # Token acquisition remains successful when the endpoint itself
+            # is temporarily unavailable, but not when its config was revoked.
+            return True
 
     async def disconnect_auth(self, name: str) -> bool:
         """Remove stored tokens and disconnect a server."""
         async with self._operation_lock(name):
-            self._token_store.delete(name)
+            self._invalidate_auth(name)
+            with self._credential_write_lock:
+                self._token_store.delete(name)
 
             client = self._clients.get(name)
             if client:

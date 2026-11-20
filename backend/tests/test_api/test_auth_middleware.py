@@ -10,8 +10,10 @@ validation does not address.
 from __future__ import annotations
 
 import json
+import secrets
 import types
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -404,3 +406,107 @@ class TestFailClosed:
                 headers={"authorization": f"Bearer {_SESSION_TOKEN}"},
             )
         assert r.status_code == 503
+
+
+class TestMcpBrowserOAuthCallback:
+    """Only the browser GET callback can use state + PKCE instead of a bearer."""
+
+    def _app(self):
+        from app.api.connectors import router
+        from app.mcp.manager import McpManager
+
+        app = _make_app(_settings())
+        app.include_router(router, prefix="/api")
+        manager = McpManager({
+            "srv": {"type": "remote", "url": "https://mcp.example.test/mcp", "enabled": False},
+        })
+        manager._token_store = MagicMock()
+        app.state.connector_registry = types.SimpleNamespace(complete_auth=manager.complete_auth)
+        return app, manager
+
+    @pytest.mark.asyncio
+    async def test_get_without_state_fails_before_oauth(self):
+        app, manager = self._app()
+        with patch("app.mcp.manager.exchange_code", new_callable=AsyncMock) as exchange:
+            async with await _client(app) as client:
+                result = await client.get("/api/connectors/oauth/callback?code=test-code")
+        assert result.status_code == 200
+        assert "Authorization failed" in result.text
+        assert '"success": false' in result.text
+        exchange.assert_not_awaited()
+        manager._token_store.save.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invalid_state_cannot_exchange_code_or_store_credentials(self):
+        app, manager = self._app()
+        with patch("app.mcp.manager.exchange_code", new_callable=AsyncMock) as exchange:
+            async with await _client(app) as client:
+                result = await client.get(
+                    "/api/connectors/oauth/callback", params={"code": "test-code", "state": "unknown-state"},
+                )
+        assert result.status_code == 200
+        assert "Authorization failed" in result.text
+        assert '"success": false' in result.text
+        exchange.assert_not_awaited()
+        manager._token_store.save.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_valid_callback_uses_stored_pkce_and_consumes_state_once(self):
+        from app.mcp.oauth import AuthServerMeta, PendingAuth, TokenSet
+
+        app, manager = self._app()
+        state = secrets.token_urlsafe(32)
+        metadata = AuthServerMeta("https://auth.example.test/authorize", "https://auth.example.test/token")
+        manager._pending_auths[state] = PendingAuth(
+            server_name="srv", mcp_url="https://mcp.example.test/mcp", auth_meta=metadata,
+            pkce_verifier="stored-private-pkce-verifier", state=state,
+            redirect_uri="http://127.0.0.1:8350/api/connectors/oauth/callback", client_id="test-client",
+        )
+        manager._pending_auth_generations[state] = 0
+        tokens = TokenSet(access_token="private-test-oauth-token")
+        with patch("app.mcp.manager.exchange_code", new_callable=AsyncMock, return_value=tokens) as exchange:
+            async with await _client(app) as client:
+                first = await client.get(
+                    "/api/connectors/oauth/callback", params={"code": "test-code", "state": state},
+                )
+                replay = await client.get(
+                    "/api/connectors/oauth/callback", params={"code": "test-code", "state": state},
+                )
+        assert first.status_code == 200 and "Authorization successful" in first.text
+        assert replay.status_code == 200 and "Authorization failed" in replay.text
+        exchange.assert_awaited_once_with(
+            auth_meta=metadata, code="test-code",
+            redirect_uri="http://127.0.0.1:8350/api/connectors/oauth/callback",
+            pkce_verifier="stored-private-pkce-verifier", client_id="test-client",
+        )
+        manager._token_store.save.assert_called_once_with("srv", tokens, metadata)
+        assert "private-test-oauth-token" not in first.text
+        assert "stored-private-pkce-verifier" not in first.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "HEAD"])
+    async def test_other_methods_on_exact_callback_stay_private(self, method):
+        app, manager = self._app()
+        async with await _client(app) as client:
+            result = await client.request(method, "/api/connectors/oauth/callback")
+        assert result.status_code == 401
+        manager._token_store.save.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,path", [
+        ("GET", "/api/connectors/oauth/callback/"),
+        ("GET", "/api/connectors/oauth/callback/other"),
+        ("GET", "/api/connectors/oauth/other"),
+        ("GET", "/api/google/oauth/callback"),
+        ("GET", "/oauth/callback"),
+        ("POST", "/api/connectors/srv/connect"),
+        ("POST", "/api/connectors/srv/auth-callback"),
+        ("GET", "/api/connectors/srv/auth-callback"),
+    ])
+    async def test_other_oauth_paths_and_initiation_stay_private(self, method, path):
+        app, manager = self._app()
+        async with await _client(app) as client:
+            result = await client.request(method, path)
+        assert result.status_code == 401
+        assert result.json()["detail"] == "Authentication required"
+        manager._token_store.save.assert_not_called()
