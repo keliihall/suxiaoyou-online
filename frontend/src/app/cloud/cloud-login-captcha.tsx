@@ -179,7 +179,9 @@ export function CloudLoginCaptcha({ disabled, resetKey, onProofChange }: { disab
       </>}
       {(loading || phase === "verifying") && <div className="cloud-captcha-loading" aria-hidden="true"><Loader2 className="cloud-spin" size={20} /></div>}
     </div>
-    <input id={sliderId} className="cloud-captcha-range" data-testid="captcha-slider" type="range" min={0} max={maxPosition} step={1} value={position} aria-label="拖动拼块至缺口" aria-valuetext={`${Math.round(position / maxPosition * 100)}%`} aria-describedby={hintId} disabled={disabled || phase !== "ready" || !imagesReady} onChange={event => setPosition(Number(event.currentTarget.value))} onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)} onPointerUp={event => void verify(Number(event.currentTarget.value))} onKeyDown={event => {
+    {/* WebKit's native range thumb owns drag capture. Capturing on the outer
+        input interrupts its native drag, so leave capture to the browser. */}
+    <input id={sliderId} className="cloud-captcha-range" data-testid="captcha-slider" type="range" min={0} max={maxPosition} step={1} value={position} aria-label="拖动拼块至缺口" aria-valuetext={`${Math.round(position / maxPosition * 100)}%`} aria-describedby={hintId} disabled={disabled || phase !== "ready" || !imagesReady} onChange={event => setPosition(Number(event.currentTarget.value))} onPointerUp={event => void verify(Number(event.currentTarget.value))} onKeyDown={event => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         event.stopPropagation();
