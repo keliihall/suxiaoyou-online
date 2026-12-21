@@ -22,6 +22,8 @@
 
 ## 专属 Mac 节点部署与管理
 
+作为项目服务器的 Mac 节点，其部署、配置和维护只通过 [CloudHall 受控通道](../AGENTS.md)进行。产品正常调用模型仍按原有授权执行。
+
 Linux runtime不执行Apple Metal。operator在真实Apple Silicon Mac上准备独立服务账号、私有Python环境和节点根目录。完整原Rapid-MLX模型catalog可通过重复 `--model` 选入白名单；`qwen2.5-0.5b` 为低资源真实验收模型。节点不执行网络安装指令、不接受租户请求任意repo/URL/缓存路径、不接管其他进程。操作者可通过重复 `--model-repo alias=owner/repository` 批准目录外模型；仅允许严格HuggingFace两段ID，拒绝本地路径、URL、revision、CLI参数和覆盖bundled/default别名。该映射只由节点启动参数配置，不能从HTTP修改。大模型需要operator确认Mac内存、磁盘及下载资源。
 
 在backend目录使用具有云端依赖的Python运行节点服务，Rapid-MLX二进制可来自另一独立venv：

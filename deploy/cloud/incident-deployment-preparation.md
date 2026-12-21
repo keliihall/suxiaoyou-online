@@ -1,5 +1,7 @@
 # 20261117 incident release preparation
 
+> **Historical record only.** These one-off upload, deployment and rollback instructions are retired. Do not rerun the controllers. Follow the [CloudHall operations policy](../../AGENTS.md) for current server work.
+
 Prepared locally only. No server operation or provider request was performed by
 this preparation. The original controllers and releases are unchanged.
 

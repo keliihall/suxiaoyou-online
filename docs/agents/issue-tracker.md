@@ -1,5 +1,7 @@
 # Issue 管理
 
+向 CloudHall 反馈操作问题或优化建议时，按[运维与反馈规范](../../AGENTS.md)私下送达，不在公开 issue 中提交内部详情。
+
 本仓库的 issue 和 PRD 使用 GitHub Issues 管理。执行 issue 操作时使用 `gh` CLI。
 
 ## 常用命令

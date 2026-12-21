@@ -1,5 +1,7 @@
 # 苏小有 Online 完整工作台开发与测试
 
+> 以下命令可用于本地开发和测试。在项目服务器上执行命令、传输配置、查看日志或备份恢复时，须按[运维规范](../AGENTS.md)使用已授权的 CloudHall 受控通道。不得用本机 Docker context 或 `DOCKER_HOST` 直连远端 daemon。
+
 Online 现在复用原客户端完整 React 工作台与原 Agent 引擎。登录后进入 `/c/new`，账户、个人模型与管理员控制台位于 `/cloud?manage=1`；`/m/*` 使用同一云登录态。旧轻量 `cloud_jobs`/Worker 保留历史兼容，新完整会话以每用户原引擎的 Session/Part/Goal/自动化数据库为准。
 
 平台 PostgreSQL 保存身份、模型路由、加密凭据、配额、账本、审计与 runtime 元数据。每用户完整引擎运行在独立容器、私有网络和命名卷中，卷含 `/tenant/state`、`/tenant/home`、`/tenant/workspaces`。同源 `/api/*` 网关根据已认证用户选定实例，原 API/SSE 协议透传；浏览器不会获得实例令牌、端口或供应商密钥。工具、子 Agent、压缩、记忆、自动化等通过中央 Provider 网关计量，图片按独立图片额度统计。

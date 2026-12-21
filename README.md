@@ -15,6 +15,8 @@
 
 ## Online 部署与使用
 
+维护本项目服务器时，请先读[运维与反馈规范](AGENTS.md)。本地打包、在 GitHub 发布制品可按原流程进行。向项目服务器传输制品、部署或回滚必须通过 CloudHall。
+
 需要 Docker Engine / Compose v2、Node.js 22 和对应镜像要求的 Python 环境。完整部署使用专用 rootless Docker daemon，为每个用户创建独立运行时、网络和持久卷。
 
 1. 按[云端部署与测试说明](docs/cloud-testing.md)从 `.env.cloud.example` 生成私有配置。
